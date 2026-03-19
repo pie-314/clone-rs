@@ -10,12 +10,12 @@ use tempfile::tempdir;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "clone-rs",
+    name = "cr",
     version,
-    about = "Clone a specific GitHub folder or file from a GitHub URL"
+    about = "Clone a specific GitHub folder, file, or repository from a GitHub URL"
 )]
 struct Args {
-    /// GitHub tree/blob URL
+    /// GitHub repository, tree, or blob URL
     url: String,
 
     /// Output path
@@ -29,6 +29,7 @@ struct Args {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RepoPathKind {
+    Repo,
     Tree,
     Blob,
 }
@@ -37,8 +38,8 @@ enum RepoPathKind {
 struct RepoSpec {
     owner: String,
     repo: String,
-    git_ref: String,
-    subpath: PathBuf,
+    git_ref: Option<String>,
+    subpath: Option<PathBuf>,
     kind: RepoPathKind,
 }
 
@@ -56,65 +57,89 @@ fn main() -> Result<()> {
     let output_path = resolve_output_path(&spec, args.out)?;
 
     prepare_output_path(&output_path, args.force)?;
-
     print_plan(&spec, &output_path);
-    run_gfc(&spec, &output_path)?;
+    run_cr(&spec, &output_path)?;
 
     println!("✓ done: {}", output_path.display());
     Ok(())
 }
 
-fn run_gfc(spec: &RepoSpec, output_path: &Path) -> Result<()> {
+fn run_cr(spec: &RepoSpec, output_path: &Path) -> Result<()> {
     ensure_git_exists()?;
-
-    let temp = tempdir().context("failed to create temporary directory")?;
-    let temp_path = temp.path();
 
     let repo_url = format!("https://github.com/{}/{}.git", spec.owner, spec.repo);
 
-    println!("→ cloning sparse repo...");
-    run_git_command(
-        Command::new("git")
-            .args([
-                "clone",
-                "--depth",
-                "1",
-                "--filter=blob:none",
-                "--sparse",
-                "--branch",
-                &spec.git_ref,
-                &repo_url,
-            ])
-            .arg(temp_path),
-        "git clone failed",
-    )?;
-
-    println!("→ selecting requested path...");
-    run_git_command(
-        Command::new("git")
-            .arg("-C")
-            .arg(temp_path)
-            .args(["sparse-checkout", "set", "--no-cone"])
-            .arg(&spec.subpath),
-        "git sparse-checkout failed",
-    )?;
-
-    let source_path = temp_path.join(&spec.subpath);
-
-    if !source_path.exists() {
-        bail!(
-            "requested path '{}' was not found after sparse checkout",
-            spec.subpath.display()
-        );
-    }
-
-    println!("→ copying to output...");
     match spec.kind {
-        RepoPathKind::Tree => copy_dir_recursive(&source_path, output_path)?,
-        RepoPathKind::Blob => copy_file_to_output(&source_path, output_path)?,
+        RepoPathKind::Repo => {
+            println!("→ cloning repository...");
+            run_git_command(
+                Command::new("git")
+                    .args(["clone", "--depth", "1", &repo_url])
+                    .arg(output_path),
+                "git clone failed",
+            )?;
+        }
+        RepoPathKind::Tree | RepoPathKind::Blob => {
+            let temp = tempdir().context("failed to create temporary directory")?;
+            let temp_path = temp.path();
+
+            let git_ref = spec
+                .git_ref
+                .as_deref()
+                .ok_or_else(|| anyhow!("missing resolved git ref"))?;
+
+            let subpath = spec
+                .subpath
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing resolved path"))?;
+
+            println!("→ cloning sparse repo...");
+            run_git_command(
+                Command::new("git")
+                    .args([
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--filter=blob:none",
+                        "--sparse",
+                        "--branch",
+                        git_ref,
+                        &repo_url,
+                    ])
+                    .arg(temp_path),
+                "git clone failed",
+            )?;
+
+            println!("→ selecting requested path...");
+            run_git_command(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(temp_path)
+                    .args(["sparse-checkout", "set", "--no-cone"])
+                    .arg(subpath),
+                "git sparse-checkout failed",
+            )?;
+
+            let source_path = temp_path.join(subpath);
+
+            if !source_path.exists() {
+                bail!(
+                    "requested path '{}' was not found after sparse checkout",
+                    subpath.display()
+                );
+            }
+
+            println!("→ copying to output...");
+            match spec.kind {
+                RepoPathKind::Tree => copy_dir_recursive(&source_path, output_path)?,
+                RepoPathKind::Blob => copy_file_to_output(&source_path, output_path)?,
+                RepoPathKind::Repo => unreachable!(),
+            }
+
+            println!("→ cleaning up temporary files...");
+        }
     }
 
-    println!("→ cleaning up temporary files...");
     Ok(())
 }
 
@@ -135,16 +160,28 @@ fn parse_github_url(input: &str) -> Result<RepoSpec> {
     ensure_git_exists()?;
 
     let base = parse_base_github_url(input)?;
-    let repo_url = format!("https://github.com/{}/{}.git", base.owner, base.repo);
-    let (git_ref, subpath) = resolve_ref_and_subpath(&repo_url, &base.tail)?;
 
-    Ok(RepoSpec {
-        owner: base.owner,
-        repo: base.repo,
-        git_ref,
-        subpath,
-        kind: base.kind,
-    })
+    match base.kind {
+        RepoPathKind::Repo => Ok(RepoSpec {
+            owner: base.owner,
+            repo: base.repo,
+            git_ref: None,
+            subpath: None,
+            kind: RepoPathKind::Repo,
+        }),
+        RepoPathKind::Tree | RepoPathKind::Blob => {
+            let repo_url = format!("https://github.com/{}/{}.git", base.owner, base.repo);
+            let (git_ref, subpath) = resolve_ref_and_subpath(&repo_url, &base.tail)?;
+
+            Ok(RepoSpec {
+                owner: base.owner,
+                repo: base.repo,
+                git_ref: Some(git_ref),
+                subpath: Some(subpath),
+                kind: base.kind,
+            })
+        }
+    }
 }
 
 fn parse_base_github_url(input: &str) -> Result<ParsedBaseUrl> {
@@ -161,19 +198,26 @@ fn parse_base_github_url(input: &str) -> Result<ParsedBaseUrl> {
         .filter(|segment| !segment.is_empty())
         .collect();
 
-    if parts.len() < 5 {
-        bail!(
-            "expected URL like: https://github.com/<owner>/<repo>/tree/<branch>/<path> or /blob/<branch>/<path>"
-        );
+    if parts.len() < 2 {
+        bail!("expected at least https://github.com/<owner>/<repo>");
     }
 
     let owner = parts[0].to_string();
-    let repo = parts[1].to_string();
+    let repo = parts[1].trim_end_matches(".git").to_string();
+
+    if parts.len() == 2 {
+        return Ok(ParsedBaseUrl {
+            owner,
+            repo,
+            kind: RepoPathKind::Repo,
+            tail: Vec::new(),
+        });
+    }
 
     let kind = match parts[2] {
         "tree" => RepoPathKind::Tree,
         "blob" => RepoPathKind::Blob,
-        _ => bail!("only GitHub tree and blob URLs are supported"),
+        _ => bail!("supported URLs are repo root, tree, and blob URLs"),
     };
 
     let tail: Vec<String> = parts[3..].iter().map(|s| s.to_string()).collect();
@@ -242,13 +286,21 @@ fn git_ref_exists(repo_url: &str, candidate_ref: &str) -> Result<bool> {
 fn resolve_output_path(spec: &RepoSpec, out: Option<PathBuf>) -> Result<PathBuf> {
     match out {
         Some(path) => Ok(path),
-        None => {
-            let name = spec
-                .subpath
-                .file_name()
-                .ok_or_else(|| anyhow!("could not determine output name from URL path"))?;
-            Ok(PathBuf::from(name))
-        }
+        None => match spec.kind {
+            RepoPathKind::Repo => Ok(PathBuf::from(&spec.repo)),
+            RepoPathKind::Tree | RepoPathKind::Blob => {
+                let subpath = spec
+                    .subpath
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("missing path for tree/blob URL"))?;
+
+                let name = subpath
+                    .file_name()
+                    .ok_or_else(|| anyhow!("could not determine output name from URL path"))?;
+
+                Ok(PathBuf::from(name))
+            }
+        },
     }
 }
 
@@ -277,9 +329,16 @@ fn prepare_output_path(path: &Path, force: bool) -> Result<()> {
 
 fn print_plan(spec: &RepoSpec, output_path: &Path) {
     println!("repo   : {}/{}", spec.owner, spec.repo);
-    println!("ref    : {}", spec.git_ref);
     println!("kind   : {}", kind_as_str(spec.kind));
-    println!("path   : {}", spec.subpath.display());
+
+    if let Some(git_ref) = &spec.git_ref {
+        println!("ref    : {}", git_ref);
+    }
+
+    if let Some(subpath) = &spec.subpath {
+        println!("path   : {}", subpath.display());
+    }
+
     println!("output : {}", output_path.display());
 }
 
@@ -350,6 +409,7 @@ fn copy_file_to_output(from: &Path, to: &Path) -> Result<()> {
 
 fn kind_as_str(kind: RepoPathKind) -> &'static str {
     match kind {
+        RepoPathKind::Repo => "repo",
         RepoPathKind::Tree => "tree",
         RepoPathKind::Blob => "blob",
     }

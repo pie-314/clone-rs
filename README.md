@@ -10,6 +10,10 @@ Clone a specific GitHub repository, folder, or file from a GitHub URL with one c
 
 without manually doing sparse checkout steps yourself.
 
+<p align="center">
+  <img src="assets/clone-rs.gif" alt="clone-rs demo" width="900">
+</p>
+
 ## Why
 
 Sometimes you want the whole repo:

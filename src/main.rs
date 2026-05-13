@@ -171,7 +171,8 @@ fn parse_github_url(input: &str) -> Result<RepoSpec> {
         }),
         RepoPathKind::Tree | RepoPathKind::Blob => {
             let repo_url = format!("https://github.com/{}/{}.git", base.owner, base.repo);
-            let (git_ref, subpath) = resolve_ref_and_subpath(&repo_url, &base.tail)?;
+            let (git_ref, subpath) =
+                resolve_ref_and_subpath(&repo_url, &base.tail, git_ref_exists)?;
 
             Ok(RepoSpec {
                 owner: base.owner,
@@ -246,7 +247,14 @@ fn clean_github_url(input: &str) -> String {
     without_query.to_string()
 }
 
-fn resolve_ref_and_subpath(repo_url: &str, tail: &[String]) -> Result<(String, PathBuf)> {
+fn resolve_ref_and_subpath<F>(
+    repo_url: &str,
+    tail: &[String],
+    check_ref: F,
+) -> Result<(String, PathBuf)>
+where
+    F: Fn(&str, &str) -> Result<bool>,
+{
     if tail.len() < 2 {
         bail!("missing ref or path");
     }
@@ -259,7 +267,7 @@ fn resolve_ref_and_subpath(repo_url: &str, tail: &[String]) -> Result<(String, P
             continue;
         }
 
-        if git_ref_exists(repo_url, &candidate_ref)? {
+        if check_ref(repo_url, &candidate_ref)? {
             return Ok((candidate_ref, PathBuf::from(candidate_path)));
         }
     }
@@ -412,5 +420,121 @@ fn kind_as_str(kind: RepoPathKind) -> &'static str {
         RepoPathKind::Repo => "repo",
         RepoPathKind::Tree => "tree",
         RepoPathKind::Blob => "blob",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clean_github_url() {
+        assert_eq!(
+            clean_github_url("https://github.com/owner/repo/"),
+            "https://github.com/owner/repo"
+        );
+        assert_eq!(
+            clean_github_url(" https://github.com/owner/repo  "),
+            "https://github.com/owner/repo"
+        );
+        assert_eq!(
+            clean_github_url("https://github.com/owner/repo?tab=readme-ov-file"),
+            "https://github.com/owner/repo"
+        );
+        assert_eq!(
+            clean_github_url("https://github.com/owner/repo#readme"),
+            "https://github.com/owner/repo"
+        );
+    }
+
+    #[test]
+    fn test_parse_base_github_url_repo() {
+        let url = "https://github.com/owner/repo";
+        let parsed = parse_base_github_url(url).unwrap();
+        assert_eq!(parsed.owner, "owner");
+        assert_eq!(parsed.repo, "repo");
+        assert_eq!(parsed.kind, RepoPathKind::Repo);
+        assert!(parsed.tail.is_empty());
+    }
+
+    #[test]
+    fn test_parse_base_github_url_tree() {
+        let url = "https://github.com/owner/repo/tree/main/src";
+        let parsed = parse_base_github_url(url).unwrap();
+        assert_eq!(parsed.owner, "owner");
+        assert_eq!(parsed.repo, "repo");
+        assert_eq!(parsed.kind, RepoPathKind::Tree);
+        assert_eq!(parsed.tail, vec!["main", "src"]);
+    }
+
+    #[test]
+    fn test_parse_base_github_url_blob() {
+        let url = "https://github.com/owner/repo/blob/v1.0/README.md";
+        let parsed = parse_base_github_url(url).unwrap();
+        assert_eq!(parsed.owner, "owner");
+        assert_eq!(parsed.repo, "repo");
+        assert_eq!(parsed.kind, RepoPathKind::Blob);
+        assert_eq!(parsed.tail, vec!["v1.0", "README.md"]);
+    }
+
+    #[test]
+    fn test_parse_base_github_url_invalid() {
+        assert!(parse_base_github_url("https://google.com").is_err());
+        assert!(parse_base_github_url("https://github.com/owner").is_err());
+        assert!(parse_base_github_url("https://github.com/owner/repo/other/ref/path").is_err());
+    }
+
+    #[test]
+    fn test_resolve_output_path() {
+        let spec_repo = RepoSpec {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            git_ref: None,
+            subpath: None,
+            kind: RepoPathKind::Repo,
+        };
+        assert_eq!(
+            resolve_output_path(&spec_repo, None).unwrap(),
+            PathBuf::from("repo")
+        );
+        assert_eq!(
+            resolve_output_path(&spec_repo, Some(PathBuf::from("custom"))).unwrap(),
+            PathBuf::from("custom")
+        );
+
+        let spec_tree = RepoSpec {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            git_ref: Some("main".to_string()),
+            subpath: Some(PathBuf::from("src/lib")),
+            kind: RepoPathKind::Tree,
+        };
+        assert_eq!(
+            resolve_output_path(&spec_tree, None).unwrap(),
+            PathBuf::from("lib")
+        );
+    }
+
+    #[test]
+    fn test_resolve_ref_and_subpath() {
+        let tail = vec![
+            "feature".to_string(),
+            "slash-branch".to_string(),
+            "src".to_string(),
+            "main.rs".to_string(),
+        ];
+
+        // Mock checker that only accepts "feature/slash-branch"
+        let checker = |_: &str, r: &str| Ok(r == "feature/slash-branch");
+
+        let (git_ref, subpath) = resolve_ref_and_subpath("url", &tail, checker).unwrap();
+        assert_eq!(git_ref, "feature/slash-branch");
+        assert_eq!(subpath, PathBuf::from("src/main.rs"));
+
+        // Mock checker that accepts "feature"
+        let checker2 = |_: &str, r: &str| Ok(r == "feature");
+        let (git_ref2, subpath2) = resolve_ref_and_subpath("url", &tail, checker2).unwrap();
+        assert_eq!(git_ref2, "feature");
+        assert_eq!(subpath2, PathBuf::from("slash-branch/src/main.rs"));
     }
 }

@@ -1,6 +1,6 @@
 [package]
-name = "cr"
-version = "0.1.1"
+name = "clone-rs"
+version = "0.1.2"
 edition = "2021"
 authors = ["pie-314"]
 description = "Clone a specific GitHub folder, file, or repository from a GitHub URL"
@@ -9,6 +9,10 @@ repository = "https://github.com/pie-314/clone-rs"
 readme = "README.md"
 keywords = ["github", "clone", "git", "sparse-checkout", "cli"]
 categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "cr"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.102"
